@@ -3,7 +3,7 @@ import {chromium} from 'playwright'
 
 const origin = (process.env.DEMO_ORIGIN ?? 'http://127.0.0.1:4181').replace(/\/$/u, '')
 const mintOrigin = 'https://moneyer.dev'
-const MUTATION_SIG = 'ab'.repeat(65)
+const MUTATION_SIG = 'cs10n1k9gsg3jryu9cdupzqey3uz87xn27ya2ux0hg6uvf460g85n43m7jxhcy4j672wrmez3ke4z60tkpajdhfxx293eyjv4d39r3u97yyeqpddyayqq2zuxva'
 const pin = '0218865ec3352afb85695bd1b6089323f802ecbf3ae2103bf8fd4d3e6fb571f0e4'
 const wrongPin = `02${'11'.repeat(32)}`
 const amountMsat = 21_000
@@ -32,7 +32,7 @@ class HostileMint {
     }
   }
 
-  noteInfo(k1, value) {
+  noteInfo(value) {
     return {
       tag: 'withdrawRequest',
       callback: this.mode === 'callback-substitution'
@@ -40,11 +40,11 @@ class HostileMint {
         : this.mode === 'definite-refusal'
           ? 'http://moneyer.dev/w/cb'
           : `${mintOrigin}/w/cb`,
-      k1,
+      payLink: `${mintOrigin}/p`,
       minWithdrawable: value,
       maxWithdrawable: value,
       defaultDescription: 'Hostile contracts-lab note',
-      mintPubkey: this.mode === 'key-substitution' ? wrongPin : pin
+      lnurlcash: {mintPubkey: this.mode === 'key-substitution' ? wrongPin : pin, fees: {base_msat: 0, ppm: 0}}
     }
   }
 
@@ -58,8 +58,10 @@ class HostileMint {
     if (url.pathname === '/.well-known/lnurlw/_') return route.fulfill({json: this.discovery()})
     if (url.pathname === '/w/cb') {
       this.callbackCalls += 1
-      const k1 = url.searchParams.get('k1') ?? ''
-      const outputHash = url.searchParams.get('h') ?? ''
+      if (route.request().method() !== 'POST' || url.search) throw new Error('Swap must use a form POST.')
+      const form = new URLSearchParams(route.request().postData() ?? '')
+      const k1 = form.get('k1') ?? ''
+      const outputHash = form.get('p') ?? ''
       const value = this.live.get(k1)
       if (value === undefined) return route.fulfill({json: {status: 'ERROR', reason: 'spent'}})
       this.live.delete(k1)
@@ -73,19 +75,21 @@ class HostileMint {
       // checks it - these scenarios are about what the client sends and
       // refuses to send - but a stand-in that omits it is standing in for a
       // mint no wallet will talk to.
-      return route.fulfill({json: {status: 'OK', sig: MUTATION_SIG}})
+      return route.fulfill({json: {status: 'OK', c: [MUTATION_SIG]}})
     }
     if (url.pathname === '/w') {
-      const k1 = url.searchParams.get('k1') ?? ''
-      if (this.mode === 'malformed-body' && k1 === this.inputSecret) {
+      if (url.searchParams.has('k1')) throw new Error('Lookup disclosed the bearer secret.')
+      const p = url.searchParams.get('p') ?? ''
+      const inputHash = hashSecret(this.inputSecret)
+      if (this.mode === 'malformed-body' && p === inputHash) {
         return route.fulfill({status: 200, contentType: 'application/json', body: '{'})
       }
-      if (this.mode === 'oversized-body' && k1 === this.inputSecret) {
+      if (this.mode === 'oversized-body' && p === inputHash) {
         return route.fulfill({status: 200, contentType: 'application/json', body: 'x'.repeat(1_048_577)})
       }
-      const value = this.live.get(k1) ?? this.outputs.get(hashSecret(k1))
+      const value = (p === inputHash ? this.live.get(this.inputSecret) : undefined) ?? this.outputs.get(p)
       if (value === undefined) return route.fulfill({json: {status: 'ERROR', reason: 'spent'}})
-      return route.fulfill({json: this.noteInfo(k1, value)})
+      return route.fulfill({json: this.noteInfo(value)})
     }
     return route.abort('blockedbyclient')
   }
@@ -141,7 +145,7 @@ try {
   const malformed = await openScenario('malformed-body', 51)
   await createRequest(malformed.page)
   await fund(malformed.page, malformed.note)
-  await expectStatus(malformed.page, 'unreadable response')
+  await expectStatus(malformed.page, 'invalid response')
   if (malformed.mint.callbackCalls !== 0) throw new Error('A malformed informational body reached a mutation callback.')
   await malformed.context.close()
 
@@ -155,7 +159,7 @@ try {
   const refused = await openScenario('definite-refusal', 85)
   await createRequest(refused.page)
   await fund(refused.page, refused.note)
-  await expectStatus(refused.page, 'only https')
+  await expectStatus(refused.page, 'must use HTTPS')
   if (refused.mint.callbackCalls !== 0) throw new Error('A provably refused callback was transmitted.')
   await refused.context.close()
 

@@ -20,8 +20,8 @@ The underlying protocol modules and tests remain so LNURLcash developers can aud
 ## Direct recipient-owned payment
 
 1. The recipient creates a random secret and signs a request containing only its SHA-256 output hash.
-2. The sender verifies the request and transfers an exact-value disposable note to that hash.
-3. The recipient probes the mint with its private secret and imports the resulting note into a wallet.
+2. The sender verifies the request and sends one swap POST to transfer the exact value to that hash.
+3. The recipient derives the public reference from its private secret, looks it up with the mint and imports the resulting note into a wallet.
 
 The static site receives no request fragment, key or bearer note. Browser JavaScript and extensions can still read local state, so keep demonstrations tiny and rotate received notes into a proper wallet immediately.
 

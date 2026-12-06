@@ -1,15 +1,15 @@
 import {
   buildNoteUrl,
-  fetchNoteInfo,
+  configureTransport,
+  fetchNoteInfoByHashShort,
   hashK1,
   noteK1,
-  RequestRefusedError,
+  isAllowedServiceUrl,
   resolveNoteInput,
-  rotateNoteWithHash,
+  rotateNoteWithHashShort,
   verifyNoteSignature,
-  withNewK1,
-  type LnurlcashOptions
-} from 'lnurlcash-kit'
+  withNewK1
+} from '@lnurlcash/kit'
 import {contractIdOf, type MintTrust, type ReceiverLockedIntent, type SignedRequest} from './protocol'
 
 export type FundingReceipt = {
@@ -44,6 +44,7 @@ export type ReceivedNote = {
 const amountMsatOf = (intent: ReceiverLockedIntent): number => Number(intent.amount) * 1000
 
 const assertCallbackAtMint = (callback: string, mintHost: string): void => {
+  if (!isAllowedServiceUrl(callback)) throw new RequestRefusedError("A mint callback must use HTTPS.")
   if (new URL(callback).host.toLowerCase() !== mintHost.toLowerCase()) {
     throw new Error('The mint tried to move the bearer spend to another host.')
   }
@@ -54,27 +55,19 @@ const noteUrlWithSignature = (withdrawLink: string, secretHex: string, amountMsa
   return signature ? withNewK1(basic, secretHex, amountMsat, signature) : basic
 }
 
-// One mutation on the wire, per attempt, always.
-//
-// lnurlcash-kit re-sends a mutation once by default when the answer is lost,
-// and LUD-25 is on its side: a SERVICE MUST replay a retried mutation rather
-// than refuse it, so against a compliant mint the second send is free and the
-// holder gets a definite answer instead of an ambiguous one.
-//
-// This lab opts out anyway, because it is the one place that assumes nothing
-// about the mint. A mint that does not honour the replay rule - which is the
-// mint this lab exists to survive - can read a re-send as a second request,
-// and the payer cannot tell the difference from out here: the output secret
-// is deliberately the recipient's alone, so the payer has no way to probe
-// what landed. The published boundary is that an ambiguous mutation is
-// reported as ambiguous and left for the recipient to resolve, and a silent
-// retry underneath would make that claim false.
-const NO_RETRY = {mutationRetries: 0} as const
+// A redirected POST could repeat a spend after the first mint callback applied it.
+configureTransport((url, signal, method, body) => fetch(url, {
+  signal,
+  method,
+  redirect: method === 'POST' ? 'error' : 'manual',
+  ...(body === undefined ? {} : {body, headers: {'content-type': 'application/x-www-form-urlencoded'}})
+}))
+
+export class RequestRefusedError extends Error {}
 
 export const fundReceiverLockedRequest = async (
   request: SignedRequest,
-  noteInput: string,
-  options: LnurlcashOptions = {}
+  noteInput: string
 ): Promise<FundingReceipt> => {
   const noteUrl = resolveNoteInput(noteInput)
   if (!noteUrl) throw new Error('That is not an LNURLcash bearer note.')
@@ -89,8 +82,8 @@ export const fundReceiverLockedRequest = async (
     throw new Error('The request names a different withdraw endpoint from the note being spent.')
   }
   const k1 = noteK1(noteUrl)
-  if (!k1) throw new Error('The note has no spend secret.')
-  const info = await fetchNoteInfo(noteUrl, options)
+  if (!k1 || !/^[0-9a-f]{64}$/iu.test(k1)) throw new Error('The note must have a bearer spend secret.')
+  const info = await fetchNoteInfoByHashShort(noteUrl, hashK1(k1))
   assertCallbackAtMint(info.callback, request.intent.mint.host)
   if (request.intent.mint.mintPubkey && info.mintPubkey !== request.intent.mint.mintPubkey) {
     throw new Error('The request and live note disagree about the mint signing key.')
@@ -100,20 +93,20 @@ export const fundReceiverLockedRequest = async (
     throw new Error(`Use an exact ${request.intent.amount} sat note. The pasted note is worth ${info.maxWithdrawable / 1000} sat.`)
   }
   try {
-    const result = await rotateNoteWithHash(info.callback, k1, request.intent.outputHash, {...options, ...NO_RETRY})
+    const result = await rotateNoteWithHashShort(info.callback, k1, request.intent.outputHash)
+    if (!result.signature) throw new Error("The mint did not return an output certificate.")
     return {
       requestEventId: request.event.id,
       contractId: contractIdOf(request.intent),
       amountMsat: required,
       mintHost: request.intent.mint.host,
       outputHash: request.intent.outputHash,
-      ...(result.signature ? {signature: result.signature} : {}),
+      signature: result.signature,
       outcome: 'confirmed',
       createdAt: Date.now()
     }
-  } catch (error) {
-    if (error instanceof RequestRefusedError) throw error
-    // The mutating GET may have landed even when its response did not. The
+  } catch {
+    // The swap POST may have landed even when its response did not. The
     // payer cannot probe the output because deliberately only the receiver
     // knows its secret. Never call this a failure and never retry with a
     // different output hash: the receiver checks the mint independently.
@@ -132,8 +125,7 @@ export const fundReceiverLockedRequest = async (
 export const receiveLockedPayment = async (
   request: SignedRequest,
   receiverSecretHex: string,
-  receipt?: FundingReceipt,
-  options: LnurlcashOptions = {}
+  receipt?: FundingReceipt
 ): Promise<ReceivedNote> => {
   if (hashK1(receiverSecretHex) !== request.intent.outputHash) throw new Error('The stored receiver secret does not belong to this request.')
   const expected = amountMsatOf(request.intent)
@@ -147,7 +139,7 @@ export const receiveLockedPayment = async (
     throw new Error('The funding receipt belongs to another request.')
   }
   const candidate = noteUrlWithSignature(request.intent.mint.withdrawLink, receiverSecretHex, expected, receipt?.signature)
-  const info = await fetchNoteInfo(candidate, options)
+  const info = await fetchNoteInfoByHashShort(candidate, request.intent.outputHash)
   assertCallbackAtMint(info.callback, request.intent.mint.host)
   if (info.maxWithdrawable !== expected) throw new Error(`The mint reports ${info.maxWithdrawable} msat, not the requested ${expected} msat.`)
   if (request.intent.mint.mintPubkey && info.mintPubkey !== request.intent.mint.mintPubkey) {
@@ -155,7 +147,7 @@ export const receiveLockedPayment = async (
   }
   let signatureVerified: boolean | null = null
   if (receipt?.signature && request.intent.mint.mintPubkey) {
-    signatureVerified = verifyNoteSignature(receiverSecretHex, expected, receipt.signature, request.intent.mint.mintPubkey)
+    signatureVerified = verifyNoteSignature(receiverSecretHex, request.intent.mint.host, expected, receipt.signature, request.intent.mint.mintPubkey)
     if (!signatureVerified) throw new Error('The mint signature on this output does not verify.')
   }
   return {
@@ -170,24 +162,23 @@ export const receiveLockedPayment = async (
 export const redirectHeldNoteToHash = async (
   held: ReceivedNote,
   receiverSecretHex: string,
-  beneficiaryOutputHash: string,
-  options: LnurlcashOptions = {}
+  beneficiaryOutputHash: string
 ): Promise<SettlementReceipt> => {
   const heldHost = new URL(held.noteUrl).host
   assertCallbackAtMint(held.callback, heldHost)
   if (!/^[0-9a-f]{64}$/u.test(beneficiaryOutputHash)) throw new Error('The beneficiary output hash is malformed.')
   try {
-    const result = await rotateNoteWithHash(held.callback, receiverSecretHex, beneficiaryOutputHash, {...options, ...NO_RETRY})
+    const result = await rotateNoteWithHashShort(held.callback, receiverSecretHex, beneficiaryOutputHash)
+    if (!result.signature) throw new Error("The mint did not return an output certificate.")
     return {
       amountMsat: held.amountMsat,
       mintHost: heldHost,
       outputHash: beneficiaryOutputHash,
-      ...(result.signature ? {signature: result.signature} : {}),
+      signature: result.signature,
       outcome: 'confirmed',
       createdAt: Date.now()
     }
-  } catch (error) {
-    if (error instanceof RequestRefusedError) throw error
+  } catch {
     return {
       amountMsat: held.amountMsat,
       mintHost: heldHost,
@@ -202,8 +193,7 @@ export const receiveRedirectedPayout = async (
   mint: MintTrust,
   amountMsat: number,
   beneficiarySecretHex: string,
-  receipt?: SettlementReceipt,
-  options: LnurlcashOptions = {}
+  receipt?: SettlementReceipt
 ): Promise<ReceivedNote> => {
   const outputHash = hashK1(beneficiarySecretHex)
   if (receipt && (
@@ -212,12 +202,12 @@ export const receiveRedirectedPayout = async (
     receipt.mintHost !== mint.host
   )) throw new Error('The settlement receipt belongs to another payout target.')
   const nextUrl = noteUrlWithSignature(mint.withdrawLink, beneficiarySecretHex, amountMsat, receipt?.signature)
-  const info = await fetchNoteInfo(nextUrl, options)
+  const info = await fetchNoteInfoByHashShort(nextUrl, outputHash)
   assertCallbackAtMint(info.callback, mint.host)
   if (info.maxWithdrawable !== amountMsat) throw new Error('The settlement output has the wrong value.')
   if (mint.mintPubkey && info.mintPubkey !== mint.mintPubkey) throw new Error('The settlement output changed mint signing key.')
   const signatureVerified = receipt?.signature && mint.mintPubkey
-    ? verifyNoteSignature(beneficiarySecretHex, amountMsat, receipt.signature, mint.mintPubkey)
+    ? verifyNoteSignature(beneficiarySecretHex, mint.host, amountMsat, receipt.signature, mint.mintPubkey)
     : null
   if (signatureVerified === false) throw new Error('The mint signature on the settlement output does not verify.')
   return {
