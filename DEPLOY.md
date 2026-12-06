@@ -2,6 +2,22 @@
 
 ## Current external state
 
+- The maintained source is [forgesworn/moneyer-protocol-lab](https://github.com/forgesworn/moneyer-protocol-lab), a fork of the archived LNURLcash demo.
+- [Release commit `01be8bea08b4`](https://github.com/forgesworn/moneyer-protocol-lab/commit/01be8bea08b4d229536b8d065fff19c32962524d) updates the page to the LUD-25 swap POST and `@lnurlcash/kit` 0.22.0.
+- `/opt/moneyer-labs/current` serves `/opt/moneyer-labs/releases/20261206T105102Z-01be8bea08b4`. The release only switched the static root.
+- The immediate rollback target is `/opt/moneyer-labs/releases/20260909T190045Z-64c8542009cb`.
+
+The Node 24 build and all 94 tests passed. Both public browser checks passed with zero console errors and zero sats moved. The checks covered the three-profile signing flow, live mint discovery and the simulated mint's rejection and lost-response cases. HTTPS redirects, security headers and public asset bytes were verified.
+
+```text
+32cff9f379c89965b2e24466944dfb832be63f3611b47216860bf3ddcfe36d85  index.html
+2c16fbbcace9e2853d4aa125e24443d77ed8c92fb010e2fb4ea9035ac9ef2dcb  favicon.svg
+605e92b0a23b293e2c542964f0103614542c0c0c67bb61919ea07a593d3867c4  assets/index-CRR9bfEb.css
+7e9e6e76e2df55d9046178b8d4bd53d3dca690b59415a4e9500bb9dcdd3a167f  assets/index-D2SeHHnP.js
+```
+
+## Previous release on 9 September 2026
+
 - `labs.moneyer.dev` has an A record for `2.29.14.244`.
 - `https://labs.moneyer.dev` is live; plain HTTP redirects to HTTPS.
 - Release commit: `64c8542009cb`.
